@@ -1,0 +1,108 @@
+# config.yaml — WhatsApp AI Agent behaviour
+# Secrets go in .env, not here. Edit freely; the service reloads on restart.
+
+bot:
+  # Operating mode: log (store only), draft (suggest to owner), auto (reply directly)
+  mode: log
+  # Your WhatsApp number, digits only with country code. Override via .env OWNER_NUMBER.
+  owner_number: ""
+  # Behaviour guards
+  cooldown_seconds: 120
+  max_replies_per_hour: 20
+  min_chars: 6
+  skip_forwarded: true
+  owner_only_dm: true
+  quiet_hours:
+    start: "23:00"
+    end: "07:00"
+  # Allowed groups: ["all"] stores everything, [] stores nothing (selective),
+  # or list of specific group JIDs/names to store only from those chats
+  allowed_groups: []
+
+llm:
+  base_url: "https://api.sarvam.ai/v1"
+  model: "sarvam-105b"
+  temperature: 0.3
+  timeout_ms: 60000
+
+whatsapp:
+  auth_dir: "data/auth"
+  mark_online_on_connect: false
+  sync_full_history: false
+
+qa:
+  enable_fts: true
+  fts_language: "en"
+  cite_dates: true
+  answer_language: "auto"
+  max_context_messages: 25
+  allowlist:
+    - "meeting"
+    - "payment"
+    - "maintenance"
+  # If non-empty, /ask questions must match at least one allowlist pattern (or be a command)
+
+secretary:
+  classification:
+    vip_numbers: []              # digits-only numbers, e.g. ["9198XXXXXXXX"]
+    business_keywords: []        # e.g. ["business", "api"]
+  meeting:
+    default_duration_min: 60
+    working_hours:
+      start: "09:00"
+      end: "18:00"
+    timezone: "Asia/Kolkata"
+  calendar:
+    provider: none               # none | google | zoho
+    google:
+      credentials_file: "config/google-credentials.json"
+      calendar_id: "primary"
+    zoho:
+      oauth_redirect_uri: "http://localhost:3000/oauth/zoho/callback"
+      calendar_id: ""
+
+briefings:
+  morning:
+    enabled: true
+    time: "07:30"
+    timezone: "Asia/Kolkata"
+    recipients: ["owner"]
+  pre_meeting:
+    enabled: true
+    before_minutes: 15
+  evening:
+    enabled: true
+    time: "20:00"
+    timezone: "Asia/Kolkata"
+
+approvals:
+  code_prefix: "A"               # short codes like #A12
+  expiry_minutes: 1440           # 24 hours
+  require_owner_for_create: false
+
+health:
+  check_interval_seconds: 300
+  disk_path: "."
+  temp_enabled: false            # enable only where supported (Linux sysfs)
+
+backups:
+  enabled: true
+  schedule: "0 2 * * *"          # nightly 2 AM local (cron)
+  retention_days: 30
+  encrypt: true
+  encryption_key_env: "BACKUP_ENCRYPTION_KEY"
+  dir: "data/backups"
+  keep_last_n: 7
+
+dashboard:
+  enabled: true
+  host: "127.0.0.1"
+  port: 3200
+
+google_drive:
+  enabled: true
+  credentials_file: "config/google-credentials.json"
+  token_file: "data/google-drive-token.json"
+  root_folder_name: "WhatsApp-AI-Agent"
+  sync_interval_minutes: 5
+  sync_on_message: true

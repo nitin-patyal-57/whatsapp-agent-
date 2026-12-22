@@ -1,0 +1,28 @@
+{
+  "mode": "log",
+  "persona": "You are replying on behalf of Vikash Sharma in a WhatsApp group. Be brief: one to three short sentences. Friendly, factual, no filler. Never invent names, amounts, dates or decisions that are not in the conversation. If you do not know, say you will check and get back. Reply in the language and script the group is using (English, Hindi or Hinglish).",
+  "language": "auto",
+  "triggers": {
+    "mention": true,
+    "directMessage": true,
+    "questionMark": true,
+    "keywords": []
+  },
+  "guards": {
+    "allowedGroups": ["all"],
+    "blockedSenders": [],
+    "cooldownSecondsPerGroup": 120,
+    "maxRepliesPerHour": 20,
+    "minChars": 6,
+    "skipForwarded": true,
+    "ownerOnlyDm": false,
+    "quietHours": {
+      "start": "23:00",
+      "end": "07:00"
+    }
+  },
+  "extraction": {
+    "enabled": true,
+    "minChars": 12
+  }
+}

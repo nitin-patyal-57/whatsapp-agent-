@@ -1,0 +1,73 @@
+{
+  "name": "wa-agent",
+  "version": "1.0.0",
+  "main": "electron/main.mjs",
+  "scripts": {
+    "start": "node src/index.js",
+    "dashboard": "node src/dashboard.js",
+    "electron": "electron .",
+    "build:exe": "electron-builder --win dir",
+    "ask": "node src/ask.js",
+    "events": "node src/ask.js --events",
+    "extract": "node src/extract.js",
+    "demo": "node src/seed-demo.js",
+    "test": "node test/smoke.test.js",
+    "backup": "node src/backup.js",
+    "health": "node src/health.js",
+    "briefings": "node src/briefings.js",
+    "migrate": "node src/migrations.js"
+  },
+  "build": {
+    "appId": "com.waagent.desktop",
+    "productName": "WhatsApp AI Agent",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "src/**/*",
+      "electron/**/*",
+      "package.json",
+      "!data/**",
+      "!.env",
+      "!config/google-credentials.json"
+    ],
+    "extraResources": [
+      "config.yaml",
+      ".env.example"
+    ],
+    "asar": true,
+    "asarUnpack": [
+      "node_modules/node-sqlite3-wasm/**"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "dir",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    }
+  },
+  "license": "ISC",
+  "description": "WhatsApp AI Agent — self-hosted WhatsApp assistant with SQLite archive, Q&A, auto-reply, secretary, briefings, and approval desk.",
+  "dependencies": {
+    "@whiskeysockets/baileys": "^7.0.0",
+    "dotenv": "^18.0.10",
+    "js-yaml": "^5.5.1",
+    "node-cron": "^4.6.0",
+    "node-sqlite3-wasm": "^0.8.61",
+    "pino": "^10.4.0",
+    "qrcode-terminal": "^0.12.0"
+  },
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  }
+}
