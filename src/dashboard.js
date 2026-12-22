@@ -67,7 +67,11 @@ function checkAuth(req, url, token) {
   return false;
 }
 
-export function createDashboardServer({ ctx, getState = () => ({ state: 'offline', detail: 'Dashboard standalone' }) }) {
+export function createDashboardServer({
+  ctx,
+  getState = () => ({ state: 'offline', detail: 'Dashboard standalone' }),
+  getOwnerState = () => null
+}) {
   const activeConfig = ctx?.config || config;
   const token = activeConfig.dashboard?.token || '';
 
@@ -90,6 +94,7 @@ export function createDashboardServer({ ctx, getState = () => ({ state: 'offline
       // ---- GET /api/status ----
       if (pathname === '/api/status' && req.method === 'GET') {
         const wa = getState();
+        const ownerWa = getOwnerState();
         const stats = db.stats();
         const chats = db.listChats(200);
         const allowedGroups = activeConfig.allowed_groups ?? [];
@@ -97,6 +102,7 @@ export function createDashboardServer({ ctx, getState = () => ({ state: 'offline
         const mediaCount = db.listMedia({ limit: 500 }).length;
         sendJson(res, 200, {
           whatsapp: wa,
+          ownerWhatsapp: ownerWa,
           mode: activeConfig.mode || 'log',
           ownerNumberConfigured: Boolean(activeConfig.owner_number),
           drive: ctx?.driveSync?.status ? ctx.driveSync.status() : null,
@@ -361,11 +367,11 @@ if (process.argv[1] && process.argv[1].endsWith('dashboard.js')) {
   startDashboard({ ctx, getState: () => ({ state: 'offline', detail: 'Standalone dashboard mode (WhatsApp not running)' }) });
 }
 
-export function startDashboard({ ctx, getState, host, port }) {
+export function startDashboard({ ctx, getState, getOwnerState, host, port }) {
   const activeConfig = ctx?.config || config;
   const bindHost = host || activeConfig.dashboard?.host || '127.0.0.1';
   const bindPort = port ?? activeConfig.dashboard?.port ?? 3200;
-  const server = createDashboardServer({ ctx, getState });
+  const server = createDashboardServer({ ctx, getState, getOwnerState });
   server.listen(bindPort, bindHost, () => {
     console.log(`Dashboard ready at http://${bindHost}:${bindPort}`);
   });
@@ -613,6 +619,7 @@ const DASHBOARD_HTML = `<!doctype html>
     <div class="brand">
       <span>WhatsApp AI Agent</span>
       <span id="waBadge" class="pill warn">Connecting...</span>
+      <span id="ownerWaBadge" class="pill warn" style="display:none;">Owner Listener...</span>
       <span id="modeBadge" class="pill">mode: log</span>
       <span id="driveBadge" class="pill">Drive: checking...</span>
       <button id="driveConnectBtn" style="display:none;" class="primary" onclick="connectDrive()">Connect Google Drive</button>
@@ -625,10 +632,20 @@ const DASHBOARD_HTML = `<!doctype html>
   <section class="qr-banner" id="qrBanner">
     <pre id="qrAscii"></pre>
     <div>
-      <h3 style="margin:0 0 6px;font-size:15px;">Link Your WhatsApp Number</h3>
+      <h3 style="margin:0 0 6px;font-size:15px;">Link Chatbot WhatsApp Number</h3>
       <p style="margin:0;font-size:13px;color:var(--muted);max-width:440px;">
-        Open <strong>WhatsApp → Settings → Linked Devices → Link a Device</strong> on your phone and scan this QR code.
-        Once linked, all groups the number is in will appear below so you can grant access.
+        Open <strong>WhatsApp → Settings → Linked Devices → Link a Device</strong> on the Chatbot phone and scan this QR code.
+      </p>
+    </div>
+  </section>
+
+  <section class="qr-banner" id="ownerQrBanner">
+    <pre id="ownerQrAscii"></pre>
+    <div>
+      <h3 style="margin:0 0 6px;font-size:15px;">Link Owner Phone (For Personal 1-on-1 Chats)</h3>
+      <p style="margin:0;font-size:13px;color:var(--muted);max-width:460px;">
+        Open <strong>WhatsApp → Settings → Linked Devices → Link a Device</strong> on your <strong>Owner phone</strong> and scan this QR code.
+        This listener is <strong>silent &amp; read-only</strong> — it never replies to your contacts, and automatically stores allowed personal chats, PDFs, and images.
       </p>
     </div>
   </section>
@@ -769,10 +786,24 @@ const DASHBOARD_HTML = `<!doctype html>
         const badge = document.getElementById('waBadge');
         if (wa.state === 'connected') {
           badge.className = 'pill ok';
-          badge.textContent = 'Connected: ' + (wa.phone || 'WhatsApp');
+          badge.textContent = 'Bot: ' + (wa.phone || 'Connected');
         } else {
           badge.className = 'pill warn';
-          badge.textContent = wa.detail || wa.state || 'Offline';
+          badge.textContent = 'Bot: ' + (wa.detail || wa.state || 'Offline');
+        }
+        const ow = s.ownerWhatsapp;
+        const oBadge = document.getElementById('ownerWaBadge');
+        if (ow && ow.state && ow.state !== 'disabled') {
+          oBadge.style.display = 'inline-flex';
+          if (ow.state === 'connected') {
+            oBadge.className = 'pill ok';
+            oBadge.textContent = 'Owner: ' + (ow.phone || 'Connected');
+          } else {
+            oBadge.className = 'pill warn';
+            oBadge.textContent = 'Owner: ' + (ow.detail || ow.state);
+          }
+        } else {
+          oBadge.style.display = 'none';
         }
         document.getElementById('modeBadge').textContent = 'mode: ' + s.mode + ' | ' + s.llm.model;
         const drive = s.drive;
@@ -808,6 +839,13 @@ const DASHBOARD_HTML = `<!doctype html>
           document.getElementById('qrAscii').textContent = wa.qrAscii;
         } else {
           qrBanner.style.display = 'none';
+        }
+        const ownerQrBanner = document.getElementById('ownerQrBanner');
+        if (ow && ow.qrAscii && ow.state !== 'connected') {
+          ownerQrBanner.style.display = 'flex';
+          document.getElementById('ownerQrAscii').textContent = ow.qrAscii;
+        } else {
+          ownerQrBanner.style.display = 'none';
         }
       } catch (e) { /* ignore transient poll errors */ }
     }

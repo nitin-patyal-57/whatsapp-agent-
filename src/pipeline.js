@@ -92,11 +92,29 @@ export async function handleMessage(ctx, msg) {
   const senderJid = msg.senderJid ?? chatJid;
   const ownerNum = activeConfig.owner_number || activeConfig.ownerNumber || '';
   const isGroup = msg.isGroup ?? false;
-  const isSelfChat = !isGroup && !!msg.fromMe && botJids.some((b) => sameJid(chatJid, b));
-  const isOwnerDm = !isGroup && !msg.fromMe && isOwner(senderJid, false, ownerNum, msg.senderAltJid);
-  const isBotDirectChat = isSelfChat || isOwnerDm;
+  const readOnlyListener = Boolean(ctx.readOnlyListener);
+  const isSelfChat = !isGroup && !!msg.fromMe && (readOnlyListener
+    ? (ctx.listenerJids || []).some((b) => sameJid(chatJid, b))
+    : botJids.some((b) => sameJid(chatJid, b)));
+  const isOwnerDm = !readOnlyListener && !isGroup && !msg.fromMe && isOwner(senderJid, false, ownerNum, msg.senderAltJid);
+  const isBotDirectChat = !readOnlyListener && (isSelfChat || isOwnerDm);
 
-  const discoveredName = msg.groupName ?? (!isGroup && !msg.fromMe ? msg.senderName : null) ?? null;
+  // In dual-session Owner Listener mode, never store the Q&A DM between Owner and Chatbot (7888787322) or Self-Chat
+  if (readOnlyListener) {
+    const isBotPeer = botJids.some(
+      (b) => sameJid(chatJid, b) || (!isGroup && (sameJid(senderJid, b) || sameJid(msg.senderAltJid, b)))
+    );
+    if (isBotPeer || isSelfChat) {
+      return { stored: false, replied: false, reason: 'bot chat skipped by owner listener' };
+    }
+  }
+
+  const peerPhoneJid = !isGroup ? [msg.senderJid, msg.senderAltJid].find((j) => j && j.endsWith('@s.whatsapp.net')) : null;
+  const peerPhone = peerPhoneJid ? peerPhoneJid.replace(/@.*$/, '').replace(/[^0-9]/g, '') : null;
+  const discoveredName =
+    msg.groupName ??
+    (!isGroup && !msg.fromMe ? msg.senderName : null) ??
+    (!isGroup && chatJid.endsWith('@lid') ? peerPhone : null);
 
   let existingChat = null;
   let chatRow = null;
@@ -111,7 +129,22 @@ export async function handleMessage(ctx, msg) {
   const effectiveChatName = discoveredName || chatRow?.name || existingChat?.name || null;
 
   // ---- Authorization check: only store from authorized (selected) chats ----
-  const isManaged = chatRow?.managed === 1;
+  let isManaged = chatRow?.managed === 1;
+  if (!isManaged && !isGroup && !isSelfChat) {
+    const candidateJids = [chatJid, msg.senderJid, msg.senderAltJid].filter(Boolean);
+    const managedDms = db.listManagedChats().filter((c) => c.is_group === 0);
+    isManaged = candidateJids.some((cand) => {
+      const incomingDigits = String(cand).replace(/@.*$/, '').replace(/[^0-9]/g, '');
+      if (incomingDigits.length < 10) return false;
+      return managedDms.some((c) => {
+        const d = String(c.jid || '').replace(/@.*$/, '').replace(/[^0-9]/g, '');
+        return d === incomingDigits || (d.length === 10 && incomingDigits.endsWith(d)) || (incomingDigits.length === 10 && d.endsWith(incomingDigits));
+      });
+    });
+    if (isManaged && !isBotDirectChat) {
+      db.setChatManaged(chatJid, true);
+    }
+  }
   const allowedGroups = activeConfig.allowed_groups ?? rules?.guards?.allowedGroups ?? [];
   const hasWildcard = allowedGroups.includes('all') || allowedGroups.includes('*');
   const matchesConfigEntry = allowedGroups.some((g) =>
@@ -123,8 +156,8 @@ export async function handleMessage(ctx, msg) {
   const cmd = parseCommand(msg.text);
   const senderIsOwner = isOwner(senderJid, !!msg.fromMe, ownerNum, msg.senderAltJid);
 
-  // Allow owner commands (e.g. /allow, /chats, /help, /ask) even before a chat is authorized
-  if (cmd && (isAuthorized || senderIsOwner || isBotDirectChat)) {
+  // Owner commands run only on the primary Chatbot session, never on the silent Owner Listener
+  if (!readOnlyListener && cmd && (isAuthorized || senderIsOwner || isBotDirectChat)) {
     let triggerMessageId = null;
     if (isAuthorized && !isBotDirectChat) {
       ensureContact(senderJid, msg.senderName ?? null, msg.senderJid ? msg.senderJid.replace(/@.*$/, '') : null);
@@ -193,9 +226,26 @@ export async function handleMessage(ctx, msg) {
   }
 
   // ---- Direct chat with the bot (Self-Chat "Message Yourself" or Owner DM) ----
+  // If Owner sends an image/document/file directly to the bot (with or without caption), save it.
+  if (isBotDirectChat && msg.hasMedia) {
+    ensureContact(senderJid, msg.senderName ?? null, msg.senderJid ? msg.senderJid.replace(/@.*$/, '') : null);
+    if (ctx.downloadMedia && !msg.mediaFilePath) {
+      await ctx.downloadMedia(msg);
+    }
+    const savedMediaMsg = db.saveMessage(msg);
+    if (!savedMediaMsg || savedMediaMsg.isDuplicate) {
+      return { stored: false, replied: false, reason: 'duplicate' };
+    }
+    ctx.driveSync?.syncChatAfterMessage?.(chatJid).catch(() => {});
+    if (msg.mediaFileName && send) {
+      await send(chatJid, `Saved file: ${msg.mediaFileName}`).catch(() => {});
+    }
+    return { stored: true, replied: Boolean(msg.mediaFileName), reason: 'bot direct media saved' };
+  }
+
   // Answers any natural question from the database regardless of BOT_MODE,
   // and does not pollute the archived chats table with bot Q&A chatter.
-  if (isBotDirectChat && msg.text && msg.text.trim()) {
+  if (isBotDirectChat && !msg.hasMedia && msg.text && msg.text.trim()) {
     const trimmed = msg.text.trim();
     if (/^(hi|hello|hey|hlo|namaste)(\s+(bot|agent|assistant|there))?[!.]*$/i.test(trimmed)) {
       const scope = getAuthorizedScope(activeConfig);
@@ -209,7 +259,7 @@ export async function handleMessage(ctx, msg) {
       return { stored: false, replied: true, reason: 'bot direct greeting' };
     }
 
-    const { answer, attachments, directFileMatched } = await handleAskDetailed({
+    const { answer, attachments, directFileMatched, fileRequested } = await handleAskDetailed({
       question: trimmed,
       senderJid,
       senderName: msg.senderName,
@@ -221,7 +271,7 @@ export async function handleMessage(ctx, msg) {
     if (answer && send) {
       try {
         await send(chatJid, answer);
-        const wantsFileSent = directFileMatched || /\b(send|get|download|open|share)\b/i.test(trimmed);
+        const wantsFileSent = Boolean(directFileMatched || fileRequested || /\b(send|get|download|open|share|show|give)\b/i.test(trimmed));
         if (wantsFileSent && attachments?.length) {
           for (const att of attachments.slice(0, 3)) {
             const md = db.getMediaById(att.id);
@@ -288,6 +338,9 @@ export async function handleMessage(ctx, msg) {
 
   // Sync chat & any new files to Google Drive in the background
   ctx.driveSync?.syncChatAfterMessage?.(chatJid).catch(() => {});
+
+  // Silent read-only Owner Listener stops immediately after storing (never replies or extracts)
+  if (readOnlyListener) return { stored: true, replied: false, reason: 'owner listener stored', classification };
 
   if (msg.fromMe) return { stored: true, replied: false, reason: 'own message' };
 
@@ -545,18 +598,59 @@ export async function handleAskDetailed({ question, senderJid, senderName, chatJ
   }
 
   const scope = getAuthorizedScope(activeConfig);
+  const ownerNum = activeConfig.owner_number || activeConfig.ownerNumber || '';
+  const callerIsOwner = isOwner(senderJid, fromMe, ownerNum);
   const allowedJids = scope.jids;
 
   if (Array.isArray(allowedJids) && allowedJids.length === 0) {
     return { answer: 'No chats or groups are authorized yet. Send `/chats` to view your chats and `/allow <number or name>` to grant me access.', attachments: [] };
   }
+  const mediaAllowedJids = Array.isArray(allowedJids) && callerIsOwner && chatJid && !chatJid.endsWith('@g.us')
+    ? Array.from(new Set([...allowedJids, chatJid]))
+    : allowedJids;
 
-  // Detect if the user asked about a specific authorized chat/person by name
+  // Resolve phone-number aliases for @lid DMs (from messages.sender_jid) so "8580757662" matches 109118...@lid
+  const dmPhonesByChat = new Map();
+  const activeDmPhones = new Set();
+  for (const c of scope.chats) {
+    if (c.is_group) continue;
+    const phones = new Set();
+    const jidDigits = String(c.jid || '').replace(/@.*$/, '').replace(/[^0-9]/g, '');
+    if (!c.jid.endsWith('@lid') && jidDigits.length >= 10) phones.add(jidDigits);
+    for (const m of db.recentMessages(c.jid, 10)) {
+      if (m.sender_jid && m.sender_jid.endsWith('@s.whatsapp.net')) {
+        const pd = m.sender_jid.replace(/@.*$/, '').replace(/[^0-9]/g, '');
+        if (pd.length >= 10) phones.add(pd);
+      }
+    }
+    dmPhonesByChat.set(c.jid, Array.from(phones));
+    if ((c.stored_message_count ?? c.message_count ?? 0) > 0) {
+      for (const p of phones) activeDmPhones.add(p.slice(-10));
+    }
+  }
+  const chatLabelByJid = new Map();
+  for (const c of scope.chats) {
+    const phones = dmPhonesByChat.get(c.jid) || [];
+    const fallbackPhone = phones[0] || c.jid.replace(/@.*$/, '');
+    const baseName = c.name && c.name !== c.jid.replace(/@.*$/, '') ? c.name : null;
+    const label = baseName
+      ? (fallbackPhone && !baseName.includes(fallbackPhone.slice(-10)) ? `${baseName} (${fallbackPhone})` : baseName)
+      : fallbackPhone;
+    chatLabelByJid.set(c.jid, label);
+  }
+
+  // Detect if the user asked about a specific authorized chat/person by name or phone (10-digit suffix aware)
   const qLower = String(question || '').toLowerCase();
+  const qDigits = qLower.replace(/[^0-9]/g, '');
   const mentionedChats = scope.chats.filter((c) => {
     const label = (c.name || '').trim().toLowerCase();
     const num = c.jid.replace(/@.*$/, '');
-    return (label.length >= 2 && qLower.includes(label)) || (num.length >= 7 && qLower.includes(num));
+    if ((label.length >= 2 && qLower.includes(label)) || (num.length >= 7 && qLower.includes(num))) return true;
+    const phones = dmPhonesByChat.get(c.jid) || [];
+    return phones.some((p) => {
+      const p10 = p.slice(-10);
+      return qLower.includes(p) || (p10.length === 10 && (qLower.includes(p10) || qDigits.includes(p10)));
+    });
   });
 
   // Search FTS5 + recent + chat-targeted messages across authorized chats
@@ -564,8 +658,8 @@ export async function handleAskDetailed({ question, senderJid, senderName, chatJ
   const recent = db.recentAcrossGroups(25, allowedJids);
   const targetedMsgs = mentionedChats.flatMap((c) => db.recentMessages(c.jid, 30));
   const events = db.listEvents({ limit: 25 }).filter((e) => !Array.isArray(allowedJids) || allowedJids.includes(e.chat_jid));
-  const mediaHits = db.searchMedia(question, 10, allowedJids);
-  const recentMedia = db.listMedia({ allowedChatJids: allowedJids, limit: 15 });
+  const mediaHits = db.searchMedia(question, 10, mediaAllowedJids);
+  const recentMedia = db.listMedia({ allowedChatJids: mediaAllowedJids, limit: 15 });
   const targetedMedia = mentionedChats.flatMap((c) => db.listMedia({ chatJid: c.jid, limit: 15 }));
 
   const seen = new Set();
@@ -590,22 +684,29 @@ export async function handleAskDetailed({ question, senderJid, senderName, chatJ
   }
 
   // Fast-path: if the user typed a file/PDF name (or "open <filename>"), open it directly in chat
-  const allAuthorizedMedia = db.listMedia({ allowedChatJids: allowedJids, limit: 200 });
-  const qClean = String(question || '').trim().replace(/^["'`]+|["'`]+$/g, '');
-  const actionMatch = qClean.match(/^(?:open|show|get|send|download|view|give\s+me|find)\s+(?:the\s+)?(?:file\s+|pdf\s+)?(.+)$/i);
-  const candidate = (actionMatch ? actionMatch[1] : qClean).trim().replace(/^["'`]+|["'`]+$/g, '').toLowerCase();
-  const hasFileExt = /\.(pdf|docx?|xlsx?|pptx?|csv|txt|zip|rar|png|jpe?g|webp|gif|mp4|mp3|ogg|m4a)$/i.test(candidate);
+  const allAuthorizedMedia = db.listMedia({ allowedChatJids: mediaAllowedJids, limit: 200 });
+  const qClean = String(question || '').trim().replace(/^["'`]+|["'`?!.,\s]+$/g, '');
+  const actionMatch = qClean.match(/^(?:open|show|get|send|download|view|give\s*me|find)\s+(?:(?:the|this|that|my|last|latest|recent|all)\s+)*(?:file\s+|pdf\s+)?(.+)$/i);
+  const candidate = (actionMatch ? actionMatch[1] : qClean)
+    .trim()
+    .replace(/^["'`]+|["'`]+$/g, '')
+    .replace(/^(?:the|this|that|my|last|latest|recent|all)\s+/i, '')
+    .toLowerCase();
+  const hasFileExt = /\.(pdf|docx?|xlsx?|pptx?|csv|txt|zip|rar|7z|exe|msi|apk|bat|png|jpe?g|webp|gif|mp4|mp3|ogg|m4a)$/i.test(candidate);
 
+  const isPhotoAlias = /^(image|images|photo|photos|pic|pics|picture|pictures|img|screenshot|screenshots)$/i.test(candidate);
   if (candidate.length >= 3 && allAuthorizedMedia.length > 0) {
     const directMatches = allAuthorizedMedia.filter((md) => {
       const fn = String(md.file_name || '').toLowerCase();
       const fnNoExt = fn.replace(/\.[^.]+$/, '');
+      const mime = String(md.mime_type || '').toLowerCase();
       if (fn === candidate || fnNoExt === candidate) return true;
+      if (isPhotoAlias && mime.startsWith('image/')) return true;
       if ((actionMatch || hasFileExt) && fn.includes(candidate)) return true;
       return false;
     }).slice(0, 5);
 
-    if (directMatches.length > 0 && (actionMatch || hasFileExt || directMatches.some((m) => String(m.file_name || '').toLowerCase() === candidate))) {
+    if (directMatches.length > 0 && (actionMatch || hasFileExt || isPhotoAlias || directMatches.some((m) => String(m.file_name || '').toLowerCase() === candidate))) {
       const attachments = directMatches.map((md) => ({
         id: md.id,
         file_name: md.file_name,
@@ -634,8 +735,17 @@ export async function handleAskDetailed({ question, senderJid, senderName, chatJ
     }
   }
 
-  const chatSummaryLines = scope.chats.slice(0, 30).map((c) =>
-    `- ${c.name || c.jid.replace(/@.*$/, '')} (${c.is_group ? 'group' : 'person'}, messages stored: ${c.message_count ?? 0})`
+  const visibleScopeChats = scope.chats.filter((c) => {
+    if (c.is_group) return true;
+    const cnt = c.stored_message_count ?? c.message_count ?? 0;
+    if (cnt === 0 && !c.jid.endsWith('@lid')) {
+      const d10 = c.jid.replace(/@.*$/, '').replace(/[^0-9]/g, '').slice(-10);
+      if (d10.length === 10 && activeDmPhones.has(d10)) return false;
+    }
+    return true;
+  });
+  const chatSummaryLines = visibleScopeChats.slice(0, 30).map((c) =>
+    `- ${chatLabelByJid.get(c.jid) || c.name || c.jid.replace(/@.*$/, '')} (${c.is_group ? 'group' : 'person'}, messages stored: ${c.stored_message_count ?? c.message_count ?? 0})`
   );
   const eventLines = events.map((e) =>
     `[EVENT ${e.due_date || e.when_text || ''}] ${e.title}${e.notes ? ` (${e.notes})` : ''}`
@@ -648,13 +758,16 @@ export async function handleAskDetailed({ question, senderJid, senderName, chatJ
       hour: '2-digit',
       minute: '2-digit'
     });
-    const chatLabel = m.group_name ? `[${m.group_name}] ` : '';
+    const resolvedGroupOrDm = m.group_name || chatLabelByJid.get(m.chat_jid) || null;
+    const chatLabel = resolvedGroupOrDm ? `[${resolvedGroupOrDm}] ` : '';
     const who = m.from_me ? 'YOU (Owner)' : (m.sender_name || m.sender_jid?.replace(/@.*$/, '') || 'unknown');
-    return `[${dt}] ${chatLabel}${who}: ${m.text}`;
+    const body = m.text || (m.kind && m.kind !== 'conversation' ? `[${m.kind}]` : '');
+    return `[${dt}] ${chatLabel}${who}: ${body}`;
   });
   const mediaLines = mergedMedia.map((md) => {
     const date = new Date((md.created_at || 0) * 1000).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
-    const chatLabel = md.group_name ? `[${md.group_name}] ` : '';
+    const resolvedGroupOrDm = md.group_name || chatLabelByJid.get(md.chat_jid) || null;
+    const chatLabel = resolvedGroupOrDm ? `[${resolvedGroupOrDm}] ` : '';
     return `[${date}] ${chatLabel}${md.sender_name || 'unknown'} sent file "${md.file_name}" (${md.mime_type || 'file'}, ${md.file_size || 0} bytes)${md.caption ? ` caption: ${md.caption}` : ''}`;
   });
 
@@ -672,15 +785,26 @@ export async function handleAskDetailed({ question, senderJid, senderName, chatJ
       today: new Date().toISOString().slice(0, 10)
     });
 
-    const isFileQuery = /\b(file|files|pdf|pdfs|docx|xlsx|pptx|document|documents|image|images|photo|photos|attachment|attachments|media|download)\b|\.(pdf|docx?|xlsx?|pptx?|csv|txt|zip|png|jpe?g|webp|mp4|mp3)$/i.test(question);
+    const isImageQuery = /\b(image|images|photo|photos|pic|pics|picture|pictures|img|screenshot|screenshots)\b/i.test(question);
+    const isPdfQuery = /\b(pdf|pdfs)\b|\.(pdf)\b/i.test(question);
+    const isFileQuery = isImageQuery || isPdfQuery || /\b(file|files|doc|docx|xls|xlsx|ppt|pptx|exe|apk|zip|rar|video|audio|document|documents|attachment|attachments|media|download)\b|\.(docx?|xlsx?|pptx?|csv|txt|zip|rar|7z|exe|msi|apk|bat|png|jpe?g|webp|mp4|mp3)$/i.test(question);
     const answerLower = String(answer || '').toLowerCase();
-    const matchedMedia = mergedMedia.filter((md) => {
-      if (md.file_name && answerLower.includes(md.file_name.toLowerCase())) return true;
-      if (isFileQuery) {
-        return mediaHits.length > 0 ? mediaHits.some((h) => h.id === md.id) : true;
-      }
-      return false;
-    }).slice(0, 10);
+    const answerSaysMissing = /\b(no\s+(?:images|files|pdfs|matching)|does\s+not\s+contain|not\s+(?:in\s+the\s+stored|found|present))\b/i.test(answer || '');
+    const namedMedia = mergedMedia.filter((md) => md.file_name && answerLower.includes(md.file_name.toLowerCase()));
+    let matchedMedia = [];
+    if (namedMedia.length > 0) {
+      matchedMedia = namedMedia;
+    } else if (isFileQuery && !answerSaysMissing) {
+      const pool = mediaHits.length > 0 ? mediaHits : mergedMedia;
+      matchedMedia = pool.filter((md) => {
+        const mime = String(md.mime_type || '').toLowerCase();
+        const fn = String(md.file_name || '').toLowerCase();
+        if (isImageQuery && !isPdfQuery) return mime.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(fn);
+        if (isPdfQuery && !isImageQuery) return mime.includes('pdf') || fn.endsWith('.pdf');
+        return true;
+      });
+    }
+    matchedMedia = matchedMedia.slice(0, 10);
 
     const attachments = matchedMedia.map((md) => ({
       id: md.id,
@@ -706,7 +830,7 @@ export async function handleAskDetailed({ question, senderJid, senderName, chatJ
       ts: Date.now()
     });
 
-    return { answer, attachments };
+    return { answer, attachments, fileRequested: Boolean(isFileQuery && attachments.length > 0) };
   } catch (err) {
     log?.(`   /ask failed: ${err.message}`);
     // Graceful SQLite fallback when LLM is rate-limited or unreachable

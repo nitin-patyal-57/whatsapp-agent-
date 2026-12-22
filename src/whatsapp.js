@@ -53,6 +53,7 @@ function unwrap(message) {
       m.viewOnceMessageV2Extension?.message ||
       m.documentWithCaptionMessage?.message ||
       m.associatedChildMessage?.message ||
+      m.groupStatusMentionMessage?.message ||
       m.editedMessage?.message;
     if (!next) break;
     m = next;
@@ -160,14 +161,24 @@ export async function downloadMessageMedia(msg, { sock, logger, onLog = console.
   }
 }
 
-export async function connect({ onMessage, onReady, onQr, onStatus, onLog = console.log }) {
+export async function connect({
+  authDir = AUTH_DIR,
+  label = 'WhatsApp',
+  exitOnLoggedOut = true,
+  onMessage,
+  onReady,
+  onQr,
+  onStatus,
+  onLog = console.log
+}) {
   ensureDirs();
   const logger = pino({ level: 'warn' });
   let attempt = 0;
 
   async function start() {
-    onStatus?.({ state: 'connecting', detail: 'Starting WhatsApp socket...' });
-    const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+    fs.mkdirSync(authDir, { recursive: true });
+    onStatus?.({ state: 'connecting', detail: `Starting ${label}...` });
+    const { state, saveCreds } = await useMultiFileAuthState(authDir);
     const { version } = await fetchLatestBaileysVersion();
 
     const sock = makeWASocket({
@@ -196,59 +207,82 @@ export async function connect({ onMessage, onReady, onQr, onStatus, onLog = cons
     sock.ev.on('connection.update', async (update) => {
       const { connection, lastDisconnect, qr } = update;
       if (qr) {
-        console.log('\nScan this QR with WhatsApp on your phone:');
+        console.log(`\n[${label}] Scan this QR with WhatsApp on your phone:`);
         console.log('  WhatsApp > Settings > Linked devices > Link a device\n');
         qrcode.generate(qr, { small: true });
         qrcode.generate(qr, { small: true }, (ascii) => {
           onQr?.({ raw: qr, ascii });
         });
-        onStatus?.({ state: 'qr', detail: 'Waiting for QR scan' });
+        onStatus?.({ state: 'qr', detail: `${label}: Waiting for QR scan` });
       }
       if (connection === 'open') {
         attempt = 0;
         const phone = sock.user?.id?.split(':')[0] || 'unknown';
-        onLog(`Connected as ${phone} — listening.\n`);
+        onLog(`[${label}] Connected as ${phone} — listening.\n`);
         onStatus?.({ state: 'connected', phone, jid: sock.user?.id || null, detail: `Connected as ${phone}` });
         await onReady?.(sock);
       }
       if (connection === 'close') {
         const code = lastDisconnect?.error?.output?.statusCode;
         if (code === DisconnectReason.loggedOut) {
-          onStatus?.({ state: 'logged_out', detail: 'Logged out. Delete data/auth and restart.' });
-          onLog('Logged out. Delete the data/auth folder and run again to re-pair.');
-          process.exit(0);
+          onStatus?.({ state: 'logged_out', detail: `${label}: Logged out. Re-pair required.` });
+          onLog(`[${label}] Logged out. Delete ${path.basename(authDir)} and restart to re-pair.`);
+          if (exitOnLoggedOut) process.exit(0);
+          return;
         }
         attempt += 1;
         const wait = Math.min(30000, 2000 * attempt);
         onStatus?.({ state: 'reconnecting', detail: `Closed (code ${code}). Reconnecting in ${wait / 1000}s...` });
-        onLog(`Connection closed (code ${code}). Reconnecting in ${wait / 1000}s...`);
-        setTimeout(() => start().catch((e) => onLog('Reconnect failed: ' + e.message)), wait);
+        onLog(`[${label}] Connection closed (code ${code}). Reconnecting in ${wait / 1000}s...`);
+        setTimeout(() => start().catch((e) => onLog(`[${label}] Reconnect failed: ` + e.message)), wait);
       }
     });
 
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
-      if (type !== 'notify') return;
-      for (const raw of messages) {
-        const jid = raw.key?.remoteJid || '';
-        if (!jid || jid === 'status@broadcast' || jid.endsWith('@newsletter')) continue;
-        const msg = normalizeMessage(raw);
-        if (msg.isGroup) msg.groupName = await groupName(msg.groupJid);
-        if (msg.senderJid && msg.senderJid.endsWith('@lid')) {
-          try {
-            const pn = await sock.signalRepository?.lidMapping?.getPNForLID(msg.senderJid);
-            if (pn) {
-              const cleanPn = pn.replace(/:\d+@/, '@');
-              if (!msg.senderAltJid) msg.senderAltJid = cleanPn;
-              if (cleanPn.endsWith('@s.whatsapp.net')) msg.senderJid = cleanPn;
-            }
-          } catch { /* ignore lid lookup errors */ }
-        }
-
+    async function processIncomingRaw(raw) {
+      const jid = raw?.key?.remoteJid || '';
+      if (!jid || jid === 'status@broadcast' || jid.endsWith('@newsletter') || !raw?.message) return;
+      const msg = normalizeMessage(raw);
+      if (msg.isGroup) msg.groupName = await groupName(msg.groupJid);
+      if (msg.senderJid && msg.senderJid.endsWith('@lid')) {
         try {
-          await onMessage(msg, { sock, logger });
-        } catch (err) {
-          onLog(`handler error: ${err.message}`);
+          const pn = await sock.signalRepository?.lidMapping?.getPNForLID(msg.senderJid);
+          if (pn) {
+            const cleanPn = pn.replace(/:\d+@/, '@');
+            if (!msg.senderAltJid) msg.senderAltJid = cleanPn;
+            if (cleanPn.endsWith('@s.whatsapp.net')) msg.senderJid = cleanPn;
+          }
+        } catch { /* ignore lid lookup errors */ }
+      }
+
+      try {
+        await onMessage(msg, { sock, logger });
+      } catch (err) {
+        onLog(`handler error: ${err.message}`);
+      }
+    }
+
+    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+      if (type !== 'notify' && type !== 'append') return;
+      const recentCutoff = Date.now() - 10 * 60 * 1000;
+      for (const raw of messages || []) {
+        if (type === 'append') {
+          const msgTs = Number(raw?.messageTimestamp) * 1000 || 0;
+          if (!msgTs || msgTs < recentCutoff) continue;
         }
+        await processIncomingRaw(raw);
+      }
+    });
+
+    // Capture decrypted retries / placeholder-resend updates that arrive via messages.update
+    sock.ev.on('messages.update', async (updates) => {
+      for (const u of updates || []) {
+        if (!u?.update?.message) continue;
+        await processIncomingRaw({
+          key: u.key,
+          message: u.update.message,
+          messageTimestamp: u.update.messageTimestamp || Math.floor(Date.now() / 1000),
+          pushName: u.update.pushName
+        });
       }
     });
 

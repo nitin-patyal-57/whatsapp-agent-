@@ -528,6 +528,72 @@ await testAsync('2-number setup: OWNER_NUMBER messaging separate bot number (eve
   assert.strictEqual(fileReqRes.replied, true);
   assert.ok(sent.some((s) => s.j === ownerLid && typeof s.t === 'object' && s.t.document?.fileName === 'sample-doc.pdf'), 'expected actual PDF document sent over WhatsApp');
 
+  // Owner sends "show photo" when an image is stored -> matches image/* and sends it
+  const imgFile = path.join(tmp, 'image-demo.jpg');
+  fs.writeFileSync(imgFile, 'JPG-DATA');
+  const imgGroup = '120363000000000778@g.us';
+  db.upsertChat({ jid: imgGroup, name: 'Photo Group', is_group: 1, managed: 1 });
+  db.saveMessage({
+    waId: 'img-group-1',
+    groupJid: imgGroup,
+    senderJid: '919888777666@s.whatsapp.net',
+    senderName: 'Anita',
+    ts: Date.now(),
+    text: 'Office whiteboard',
+    kind: 'imageMessage',
+    mediaFilePath: imgFile,
+    mediaFileName: 'image-demo.jpg',
+    mediaMimeType: 'image/jpeg',
+    mediaFileSize: 8,
+    isGroup: true,
+    fromMe: false
+  });
+  const imgReqRes = await handleMessage(ctx, {
+    waId: 'lid-img-1',
+    groupJid: ownerLid,
+    senderJid: normalized.senderJid,
+    senderAltJid: normalized.senderAltJid,
+    senderName: 'Owner',
+    ts: Date.now(),
+    text: 'show photo',
+    kind: 'conversation',
+    isGroup: false,
+    fromMe: false
+  });
+  assert.strictEqual(imgReqRes.replied, true);
+  assert.ok(sent.some((s) => s.j === ownerLid && typeof s.t === 'object' && s.t.document?.fileName === 'image-demo.jpg'), 'expected image attachment sent over WhatsApp');
+
+  // Owner sends an image with caption directly to bot -> saved in media (not hijacked as Q&A)
+  const directImgFile = path.join(tmp, 'direct-photo.jpg');
+  fs.writeFileSync(directImgFile, 'JPG-DIRECT');
+  const directImgRes = await handleMessage(
+    {
+      ...ctx,
+      downloadMedia: async (m) => {
+        m.mediaFilePath = directImgFile;
+        m.mediaFileName = 'direct-photo.jpg';
+        m.mediaMimeType = 'image/jpeg';
+        m.mediaFileSize = 10;
+        return true;
+      }
+    },
+    {
+      waId: 'lid-direct-img-1',
+      groupJid: ownerLid,
+      senderJid: normalized.senderJid,
+      senderAltJid: normalized.senderAltJid,
+      senderName: 'Owner',
+      ts: Date.now(),
+      text: 'Save this photo',
+      kind: 'imageMessage',
+      hasMedia: true,
+      isGroup: false,
+      fromMe: false
+    }
+  );
+  assert.strictEqual(directImgRes.stored, true);
+  assert.ok(db.listMedia().some((m) => m.file_name === 'direct-photo.jpg'));
+
   // 10-digit OWNER_NUMBER without country code still matches 91-prefixed WhatsApp sender
   const tenDigitCtx = { ...ctx, config: { ...selectiveCfg, owner_number: '9123456789' } };
   const tenDigitRes = await handleMessage(tenDigitCtx, {
@@ -560,7 +626,7 @@ await testAsync('dashboard shows chats/groups, toggles access, answers Q&A, and 
     },
     config: dashCfg,
     botJids: [BOT],
-    send: async () => {}
+    send: async () => { }
   };
 
   const server = createDashboardServer({
@@ -720,7 +786,7 @@ await testAsync('placeholder message does not block subsequent PDF/DOCX delivery
       msg.mediaFileSize = 9;
       return true;
     },
-    send: async () => {}
+    send: async () => { }
   };
 
   // 1) Empty placeholder arrives first -> should not be stored
@@ -842,7 +908,7 @@ await testAsync('createDriveSync authenticates, uploads unsynced files, chat.txt
       }
     },
     fetchImpl: fakeFetch,
-    log: () => {}
+    log: () => { }
   });
 
   const authUrl = drive.getAuthUrl('http://localhost:3200/oauth/google/callback');
@@ -908,6 +974,198 @@ await testAsync('handleAskDetailed returns direct SQLite matches when LLM fails 
     }
   });
   assert.match(res.answer, /youtube\.com\/watch\?v=demo123/);
+});
+
+test('openDb({ clearStaleLock: true }) recovers from leftover .db.lock directory', () => {
+  db.closeDb();
+  const lockPath = path.join(tmp, 'agent.db.lock');
+  fs.mkdirSync(lockPath, { recursive: true });
+  const d = db.openDb({ clearStaleLock: true });
+  assert.ok(d, 'expected database handle after clearing stale lock');
+  assert.ok(db.stats().messages >= 0);
+});
+
+await testAsync('dual-session owner listener silently stores allowed personal chat messages & PDFs without replying', async () => {
+  const ownerPhone = '918580958113';
+  const botPhone = '917888787322';
+  const peerLid = '777111222333@lid';
+  const peerPhone = '919816157054@s.whatsapp.net';
+  const ownerAuthCfg = { ...config, mode: 'auto', owner_number: ownerPhone, allowed_groups: [] };
+  const botSent = [];
+  const ownerListenerCtx = {
+    llm: fakeLlm,
+    config: ownerAuthCfg,
+    botJids: [`${botPhone}:1@s.whatsapp.net`],
+    listenerJids: [`${ownerPhone}:2@s.whatsapp.net`],
+    readOnlyListener: true,
+    send: () => { throw new Error('Owner listener must never send'); }
+  };
+  const chatbotCtx = {
+    llm: {
+      ...fakeLlm,
+      async answerQuestion({ question, context }) {
+        return `Found in context: ${context.includes('walkex.pdf') ? 'walkex.pdf present' : 'missing'}`;
+      }
+    },
+    config: ownerAuthCfg,
+    botJids: [`${botPhone}:1@s.whatsapp.net`],
+    send: async (j, t) => botSent.push({ j, t })
+  };
+
+  // Owner authorizes 9816157054 via Chatbot
+  const allowRes = await handleMessage(chatbotCtx, {
+    waId: 'dual-allow-1',
+    groupJid: `${ownerPhone}@s.whatsapp.net`,
+    senderJid: `${ownerPhone}@s.whatsapp.net`,
+    senderName: 'Owner',
+    ts: Date.now(),
+    text: '/allow 9816157054',
+    kind: 'conversation',
+    isGroup: false,
+    fromMe: false
+  });
+  assert.match(allowRes.reason, /command: allow/);
+
+  // Connection 9816157054 sends a PDF directly to Owner (via @lid + remoteJidAlt)
+  const walkexPath = path.join(tmp, 'walkex.pdf');
+  fs.writeFileSync(walkexPath, '%PDF-1.4 walkex');
+  const listenerMediaRes = await handleMessage(
+    {
+      ...ownerListenerCtx,
+      downloadMedia: async (m) => {
+        m.mediaFilePath = walkexPath;
+        m.mediaFileName = 'walkex.pdf';
+        m.mediaMimeType = 'application/pdf';
+        m.mediaFileSize = 15;
+        return true;
+      }
+    },
+    {
+      waId: 'dual-peer-pdf-1',
+      groupJid: peerLid,
+      senderJid: peerPhone,
+      senderAltJid: peerPhone,
+      senderName: 'Connection',
+      ts: Date.now(),
+      text: '',
+      kind: 'documentMessage',
+      hasMedia: true,
+      isGroup: false,
+      fromMe: false
+    }
+  );
+  assert.strictEqual(listenerMediaRes.stored, true);
+  assert.strictEqual(listenerMediaRes.replied, false);
+
+  // Owner Listener skips Q&A chat between Owner and Chatbot (7888787322)
+  const botDmSkipRes = await handleMessage(ownerListenerCtx, {
+    waId: 'dual-skip-bot-1',
+    groupJid: `${botPhone}@s.whatsapp.net`,
+    senderJid: `${ownerPhone}@s.whatsapp.net`,
+    ts: Date.now(),
+    text: 'walkex.pdf',
+    kind: 'conversation',
+    isGroup: false,
+    fromMe: true
+  });
+  assert.strictEqual(botDmSkipRes.stored, false);
+  assert.strictEqual(botDmSkipRes.reason, 'bot chat skipped by owner listener');
+
+  // Owner asks Chatbot (7888787322) for walkex.pdf -> Chatbot sends it back directly!
+  const askRes = await handleMessage(chatbotCtx, {
+    waId: 'dual-ask-1',
+    groupJid: `${ownerPhone}@s.whatsapp.net`,
+    senderJid: `${ownerPhone}@s.whatsapp.net`,
+    senderName: 'Owner',
+    ts: Date.now(),
+    text: 'walkex.pdf',
+    kind: 'conversation',
+    isGroup: false,
+    fromMe: false
+  });
+  assert.strictEqual(askRes.replied, true);
+  assert.ok(botSent.some((s) => typeof s.t === 'object' && s.t.document?.fileName === 'walkex.pdf'), 'expected Chatbot to send personal chat PDF stored by Owner Listener');
+
+  // Owner asks "<topic> image" without explicit "send/show" verb -> still sends matching image directly!
+  const sbImg = path.join(tmp, 'image-soundbox.jpg');
+  fs.writeFileSync(sbImg, 'JPG-SOUNDBOX');
+  await handleMessage(
+    {
+      ...ownerListenerCtx,
+      downloadMedia: async (m) => {
+        m.mediaFilePath = sbImg;
+        m.mediaFileName = 'image-soundbox.jpg';
+        m.mediaMimeType = 'image/jpeg';
+        m.mediaFileSize = 12;
+        return true;
+      }
+    },
+    {
+      waId: 'dual-sb-img-1',
+      groupJid: peerLid,
+      senderJid: peerPhone,
+      senderAltJid: peerPhone,
+      senderName: 'Connection',
+      ts: Date.now(),
+      text: 'soundbox',
+      kind: 'imageMessage',
+      hasMedia: true,
+      isGroup: false,
+      fromMe: false
+    }
+  );
+  const sbAskRes = await handleMessage(
+    {
+      ...chatbotCtx,
+      llm: {
+        ...fakeLlm,
+        async answerQuestion() {
+          return 'Connection sent image-soundbox.jpg with caption "soundbox".';
+        }
+      }
+    },
+    {
+      waId: 'dual-sb-ask-1',
+      groupJid: `${ownerPhone}@s.whatsapp.net`,
+      senderJid: `${ownerPhone}@s.whatsapp.net`,
+      senderName: 'Owner',
+      ts: Date.now(),
+      text: 'soudbox image',
+      kind: 'conversation',
+      isGroup: false,
+      fromMe: false
+    }
+  );
+  assert.strictEqual(sbAskRes.replied, true);
+  assert.ok(botSent.some((s) => typeof s.t === 'object' && s.t.document?.fileName === 'image-soundbox.jpg'), 'expected "soudbox image" query to send matching image directly');
+
+  // Asking by 10-digit phone number (e.g. "in 9816157054 any message") resolves @lid chat & hides empty placeholder
+  let seenPhoneContext = '';
+  await handleMessage(
+    {
+      ...chatbotCtx,
+      llm: {
+        ...fakeLlm,
+        async answerQuestion({ context }) {
+          seenPhoneContext = context;
+          return 'Yes, 919816157054 has walkex.pdf and image-soundbox.jpg.';
+        }
+      }
+    },
+    {
+      waId: 'dual-phone-ask-1',
+      groupJid: `${ownerPhone}@s.whatsapp.net`,
+      senderJid: `${ownerPhone}@s.whatsapp.net`,
+      senderName: 'Owner',
+      ts: Date.now(),
+      text: 'in 9816157054 any message',
+      kind: 'conversation',
+      isGroup: false,
+      fromMe: false
+    }
+  );
+  assert.match(seenPhoneContext, /919816157054.*messages stored: 2/);
+  assert.doesNotMatch(seenPhoneContext, /9816157054 \(person, messages stored: 0\)/);
 });
 
 db.closeDb();

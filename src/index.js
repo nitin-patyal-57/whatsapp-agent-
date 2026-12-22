@@ -1,6 +1,7 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import cron from 'node-cron';
-import { config } from './config.js';
+import { config, DATA_DIR, AUTH_DIR, OWNER_AUTH_DIR } from './config.js';
 import * as db from './db.js';
 import { createLlm } from './llm.js';
 import { connect, downloadMessageMedia } from './whatsapp.js';
@@ -11,15 +12,27 @@ import { runBackup } from './backup.js';
 import { startDashboard } from './dashboard.js';
 import { createDriveSync } from './drive.js';
 
-db.openDb();
+db.openDb({ clearStaleLock: true });
 const llm = createLlm();
 const driveSync = createDriveSync({ cfg: config, log: console.log });
 let sock = null;
+let ownerSock = null;
 let waLogger = null;
 let schedulersStarted = false;
 const waState = { state: 'connecting', phone: null, jid: null, qrAscii: null, detail: 'Starting...' };
+const ownerWaState = config.owner_listener
+  ? { state: 'connecting', phone: null, jid: null, qrAscii: null, detail: 'Waiting for QR / connection...' }
+  : { state: 'disabled', phone: null, jid: null, qrAscii: null, detail: 'Disabled' };
 const recentSentIds = new Set();
 const recentSentPayloads = new Map();
+
+// Serialize incoming message handling across Bot + Owner Listener sessions so duplicate group messages dedup cleanly
+let ingestQueue = Promise.resolve();
+function enqueueIngest(task) {
+  const next = ingestQueue.then(task, task);
+  ingestQueue = next.catch(() => {});
+  return next;
+}
 
 function trackSent(res) {
   const id = res?.key?.id;
@@ -72,11 +85,19 @@ const ctx = {
       if (!doc.filePath || !fs.existsSync(doc.filePath)) {
         throw new Error(`File no longer exists on disk: ${doc.filePath || doc.fileName}`);
       }
-      content = {
-        document: fs.readFileSync(doc.filePath),
-        fileName: doc.fileName || 'file',
-        mimetype: doc.mimeType || 'application/octet-stream'
-      };
+      const mime = String(doc.mimeType || 'application/octet-stream').toLowerCase();
+      if (mime.startsWith('image/')) {
+        content = {
+          image: fs.readFileSync(doc.filePath),
+          caption: doc.caption || doc.fileName || undefined
+        };
+      } else {
+        content = {
+          document: fs.readFileSync(doc.filePath),
+          fileName: doc.fileName || 'file',
+          mimetype: doc.mimeType || 'application/octet-stream'
+        };
+      }
     } else if (typeof payload === 'string') {
       content = { text: payload };
       trackSentPayload(jid, payload);
@@ -108,7 +129,8 @@ if (!config.llm.apiKey) console.log(' ! LLM_API_KEY is empty — replies and ext
 if (config.dashboard?.enabled !== false) {
   startDashboard({
     ctx,
-    getState: () => waState
+    getState: () => waState,
+    getOwnerState: () => ownerWaState
   });
 }
 
@@ -165,7 +187,25 @@ function startSchedulers() {
   console.log('Schedulers started (health, briefings, backup, google-drive).');
 }
 
+const ownerCtx = {
+  llm,
+  config,
+  driveSync,
+  botJids: ctx.botJids,
+  listenerJids: [],
+  recentSentIds,
+  readOnlyListener: true,
+  log: (line) => console.log(`[Owner Listener] ${line}`),
+  async downloadMedia(msg) {
+    return downloadMessageMedia(msg, { sock: ownerSock, logger: waLogger, onLog: (line) => console.log(`[Owner Listener] ${line}`) });
+  },
+  send: null
+};
+
 await connect({
+  authDir: AUTH_DIR,
+  label: 'Chatbot',
+  exitOnLoggedOut: true,
   onQr: ({ ascii }) => {
     waState.qrAscii = ascii;
     waState.state = 'qr';
@@ -178,6 +218,7 @@ await connect({
   onReady: async (s) => {
     sock = s;
     ctx.botJids = [s.user?.id, s.user?.lid].filter(Boolean);
+    ownerCtx.botJids = ctx.botJids;
     console.log(`Connected as ${s.user?.id?.split(':')[0] || 'unknown'} — listening.`);
     try {
       const groups = await s.groupFetchAllParticipating();
@@ -192,22 +233,78 @@ await connect({
     console.log('Tip: Open "Message Yourself" on WhatsApp and send /chats or ask any question!');
     startSchedulers();
   },
-  onMessage: async (msg, meta) => {
+  onMessage: (msg, meta) => enqueueIngest(async () => {
     if (meta?.logger) waLogger = meta.logger;
     const who = msg.groupName || (msg.isGroup ? msg.groupJid : (msg.senderName || 'DM'));
     const stamp = new Date(msg.ts).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
-    if (msg.text) console.log(`[${stamp}] ${who} | ${msg.senderName || 'unknown'}: ${msg.text.slice(0, 100)}`);
-    else if (msg.hasMedia) console.log(`[${stamp}] ${who} | ${msg.senderName || 'unknown'}: [${msg.kind}]`);
+    let summaryLine = '';
+    if (msg.text) summaryLine = `[${stamp}] ${who} | ${msg.senderName || 'unknown'}: ${msg.text.slice(0, 100)}`;
+    else if (msg.hasMedia) summaryLine = `[${stamp}] ${who} | ${msg.senderName || 'unknown'}: [${msg.kind}]`;
+    else summaryLine = `[${stamp}] ${who} | ${msg.senderName || 'unknown'}: [${msg.kind}] (keys: ${Object.keys(msg.raw?.message || {}).join(',')})`;
+    console.log(summaryLine);
 
     const res = await handleMessage(ctx, msg);
     if (res.reason && !res.reason.startsWith('no trigger') && res.reason !== 'own message' && res.reason !== 'bot echo' && !res.reason.startsWith('command')) {
       console.log(`   (${res.reason})`);
     }
-  }
+    try {
+      fs.appendFileSync(path.join(DATA_DIR, 'agent.log'), `${new Date().toISOString()} ${summaryLine} -> ${res.reason || (res.stored ? 'stored' : 'ignored')}\n`);
+    } catch { /* ignore log write errors */ }
+  })
 });
 
-process.on('SIGINT', () => {
-  console.log('\nStopping. Data is saved in data/agent.db — run again any time.');
-  db.closeDb();
+if (config.owner_listener) {
+  connect({
+    authDir: OWNER_AUTH_DIR,
+    label: `Owner Listener (${config.owner_number || 'Owner'})`,
+    exitOnLoggedOut: false,
+    onQr: ({ ascii }) => {
+      ownerWaState.qrAscii = ascii;
+      ownerWaState.state = 'qr';
+      ownerWaState.detail = `Scan QR with ${config.owner_number || 'Owner phone'}`;
+    },
+    onStatus: (status) => {
+      Object.assign(ownerWaState, status);
+      if (status.state === 'connected') ownerWaState.qrAscii = null;
+    },
+    onReady: async (s) => {
+      ownerSock = s;
+      ownerCtx.listenerJids = [s.user?.id, s.user?.lid].filter(Boolean);
+      ownerCtx.botJids = ctx.botJids;
+      console.log(`[Owner Listener] Connected as ${s.user?.id?.split(':')[0] || 'unknown'} — silently storing authorized personal chats & groups.`);
+      try {
+        const groups = await s.groupFetchAllParticipating();
+        for (const g of Object.values(groups || {})) {
+          if (g?.id) db.upsertChat({ jid: g.id, name: g.subject || null, is_group: 1 });
+        }
+      } catch { /* ignore */ }
+    },
+    onMessage: (msg, meta) => enqueueIngest(async () => {
+      if (meta?.logger) waLogger = meta.logger;
+      const who = msg.groupName || (msg.isGroup ? msg.groupJid : (msg.senderName || 'DM'));
+      const stamp = new Date(msg.ts).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
+      const tag = msg.text ? msg.text.slice(0, 100) : `[${msg.kind}]`;
+      const summaryLine = `[Owner][${stamp}] ${who} | ${msg.senderName || (msg.fromMe ? 'Owner' : 'unknown')}: ${tag}`;
+      const res = await handleMessage(ownerCtx, msg);
+      if (res.stored) console.log(`${summaryLine} -> stored`);
+      try {
+        fs.appendFileSync(path.join(DATA_DIR, 'agent.log'), `${new Date().toISOString()} ${summaryLine} -> ${res.reason || (res.stored ? 'stored' : 'ignored')}\n`);
+      } catch { /* ignore log write errors */ }
+    })
+  }).catch((err) => {
+    console.error(`[Owner Listener] Failed to start: ${err.message}`);
+  });
+}
+
+function shutdown(signal) {
+  console.log(`\nStopping (${signal}). Data is saved in data/agent.db — run again any time.`);
+  try { db.closeDb(); } catch { /* ignore */ }
   process.exit(0);
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGBREAK', () => shutdown('SIGBREAK'));
+process.on('exit', () => {
+  try { db.closeDb(); } catch { /* ignore */ }
 });

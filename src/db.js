@@ -272,15 +272,32 @@ const SCHEMA = [
 /*  Database connection                                               */
 /* ------------------------------------------------------------------ */
 
-export function openDb() {
+export function openDb({ clearStaleLock = false } = {}) {
   if (db) return db;
   ensureDirs();
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  db = new Database(DB_PATH);
-  try { db.exec('PRAGMA busy_timeout = 5000;'); } catch { /* not fatal */ }
-  try { db.exec('PRAGMA journal_mode = WAL;'); } catch { /* not fatal */ }
-  try { db.exec('PRAGMA foreign_keys = OFF;'); } catch { /* not fatal */ }
-  for (const stmt of SCHEMA) db.exec(stmt);
+  const lockDir = `${DB_PATH}.lock`;
+
+  const init = () => {
+    db = new Database(DB_PATH);
+    try { db.exec('PRAGMA busy_timeout = 5000;'); } catch { /* not fatal */ }
+    try { db.exec('PRAGMA journal_mode = WAL;'); } catch { /* not fatal */ }
+    try { db.exec('PRAGMA foreign_keys = OFF;'); } catch { /* not fatal */ }
+    for (const stmt of SCHEMA) db.exec(stmt);
+  };
+
+  try {
+    init();
+  } catch (err) {
+    if (clearStaleLock && /database is locked/i.test(err?.message || '') && fs.existsSync(lockDir)) {
+      try { db?.close(); } catch { /* ignore */ }
+      db = null;
+      fs.rmSync(lockDir, { recursive: true, force: true });
+      init();
+    } else {
+      throw err;
+    }
+  }
   // Ensure managed and Google Drive sync columns exist on pre-existing databases
   try {
     const chatCols = db.all('PRAGMA table_info(chats)').map((c) => c.name);
@@ -313,7 +330,7 @@ export function closeDb() {
 /*  Chats                                                             */
 /* ------------------------------------------------------------------ */
 
-export function upsertChat({ jid, name = null, is_group = 0, managed = null, source = 'baileys', metadata = null }) {
+export function upsertChat({ jid, name = null, is_group = 0, managed = null, source = 'baileys', metadata = null, incrementCount = false }) {
   const d = openDb();
   const now = Date.now();
   const existing = d.get('SELECT jid FROM chats WHERE jid = ?', [jid]);
@@ -323,16 +340,16 @@ export function upsertChat({ jid, name = null, is_group = 0, managed = null, sou
        SET name = COALESCE(?, name),
            managed = COALESCE(?, managed),
            last_seen_at = ?,
-           message_count = message_count + 1,
+           message_count = message_count + ?,
            updated_at = ?
        WHERE jid = ?`,
-      [name, managed === null ? null : (managed ? 1 : 0), now, now, jid]
+      [name, managed === null ? null : (managed ? 1 : 0), now, incrementCount ? 1 : 0, now, jid]
     );
   } else {
     d.run(
       `INSERT INTO chats (jid, name, is_group, managed, source, first_seen_at, last_seen_at, message_count, metadata, created_at, updated_at)
-       VALUES (?,?,?,?,?,?,?,1,?,?,?)`,
-      [jid, name, is_group, managed ? 1 : 0, source, now, now, metadata, now, now]
+       VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+      [jid, name, is_group, managed ? 1 : 0, source, now, now, incrementCount ? 1 : 0, metadata, now, now]
     );
   }
   return d.get('SELECT * FROM chats WHERE jid = ?', [jid]);
@@ -356,7 +373,12 @@ export function listManagedChats() {
 }
 
 export function listChats(limit = 50) {
-  return openDb().all('SELECT * FROM chats ORDER BY managed DESC, last_seen_at DESC LIMIT ?', [limit]);
+  return openDb().all(
+    `SELECT c.*, (SELECT COUNT(*) FROM messages m WHERE m.chat_jid = c.jid) AS stored_message_count
+     FROM chats c
+     ORDER BY c.managed DESC, c.last_seen_at DESC LIMIT ?`,
+    [limit]
+  );
 }
 
 /* ------------------------------------------------------------------ */
@@ -495,8 +517,8 @@ export function saveMessage(m) {
     [m.waId ?? null, chatJid, senderJid, m.senderName ?? null, text, kind, fromMe, mentioned, forwarded, ts]
   );
 
-  // Ensure chat/contact rows exist
-  upsertChat({ jid: chatJid, name: m.groupName ?? null, is_group: m.isGroup ? 1 : 0 });
+  // Ensure chat/contact rows exist and increment stored count once
+  upsertChat({ jid: chatJid, name: m.groupName ?? null, is_group: m.isGroup ? 1 : 0, incrementCount: true });
   upsertContact({ jid: senderJid, name: m.senderName ?? null });
 
   const messageId = res.lastInsertRowid;

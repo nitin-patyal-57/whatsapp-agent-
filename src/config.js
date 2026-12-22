@@ -12,6 +12,7 @@ dotenv.config({ path: ENV_PATH });
 export const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(ROOT, 'data');
 export const DB_PATH = path.join(DATA_DIR, 'agent.db');
 export const AUTH_DIR = path.join(DATA_DIR, 'auth');
+export const OWNER_AUTH_DIR = path.join(DATA_DIR, 'auth-owner');
 export const CONFIG_PATH = path.join(ROOT, 'config.yaml');
 
 function readYaml(file, fallback) {
@@ -128,6 +129,9 @@ export const config = {
   // Bot-level (from config.yaml + .env overrides)
   mode: (process.env.BOT_MODE || merged.bot.mode || 'log').toLowerCase(),
   owner_number: (process.env.OWNER_NUMBER || merged.bot.owner_number || '').replace(/[^0-9]/g, ''),
+  owner_listener: process.env.OWNER_LISTENER !== undefined
+    ? process.env.OWNER_LISTENER === 'true'
+    : Boolean((process.env.OWNER_NUMBER || merged.bot.owner_number || '').replace(/[^0-9]/g, '') && (merged.bot?.owner_listener ?? true)),
   cooldown_seconds: Number(process.env.COOLDOWN_SECONDS ?? merged.bot.cooldown_seconds),
   max_replies_per_hour: Number(process.env.MAX_REPLIES_PER_HOUR ?? merged.bot.max_replies_per_hour),
   min_chars: Number(process.env.MIN_CHARS ?? merged.bot.min_chars),
@@ -221,6 +225,7 @@ function configMode() {
 export function ensureDirs() {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   fs.mkdirSync(AUTH_DIR, { recursive: true });
+  fs.mkdirSync(OWNER_AUTH_DIR, { recursive: true });
 }
 
 export function updateEnvSettings(updates = {}) {
@@ -261,5 +266,8 @@ export function updateEnvSettings(updates = {}) {
   }
   if (updates.ownerNumber !== undefined) {
     config.owner_number = String(updates.ownerNumber).replace(/[^0-9]/g, '');
+    config.owner_listener = process.env.OWNER_LISTENER !== undefined
+      ? process.env.OWNER_LISTENER === 'true'
+      : Boolean(config.owner_number && (merged.bot?.owner_listener ?? true));
   }
 }

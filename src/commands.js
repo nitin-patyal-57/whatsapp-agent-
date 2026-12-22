@@ -93,7 +93,12 @@ function resolveTargetChat(target, currentChatJid, currentChatName) {
   const digits = trimmed.replace(/[^0-9]/g, '');
   if (digits.length >= 7 && !trimmed.includes('@') && /^\+?[\d\s-]+$/.test(trimmed)) {
     const dmJid = `${digits}@s.whatsapp.net`;
-    const byNum = allChats.find((c) => c.jid === dmJid || (!c.is_group && c.jid.replace(/@.*$/, '') === digits));
+    const byNum = allChats.find((c) => {
+      if (c.jid === dmJid) return true;
+      if (c.is_group) return false;
+      const cDigits = c.jid.replace(/@.*$/, '').replace(/[^0-9]/g, '');
+      return cDigits === digits || (digits.length === 10 && cDigits.length >= 11 && cDigits.endsWith(digits));
+    });
     if (byNum) return byNum;
     return db.upsertChat({ jid: dmJid, name: null, is_group: 0 });
   }
